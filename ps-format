@@ -1,0 +1,207 @@
+#!/usr/bin/env -S pwsh -NoProfile -NonInteractive -File
+# A read-only Powershell formatter
+using namespace System.Management.Automation.Language
+
+$usage = @'
+usage: ps-format [options] FILE
+
+Print a readable copy of a PowerShell script. The script is never run.
+FILE can be - to read from stdin.
+
+  -o, --output PATH  write to PATH instead of stdout
+      --force        let -o replace an existing file
+      --no-color     no color in a terminal (NO_COLOR does the same)
+  -h, --help         show this help
+
+Line counts and warnings go to stderr.
+Exits 0 on success, 1 on failure and 2 on a mistake in the options.
+'@
+
+$ErrorActionPreference = 'Stop'
+
+# Replaces characters that would control the terminal, or reorder the text on
+# it, with their hexadecimal codes. A sample can hold them to hide code.
+function Get-Visible([string]$Text) {
+    [regex]::Replace($Text, '[\x00-\x08\x0B-\x1F\x7F-\x9F\u200E\u200F\u202A-\u202E\u2066-\u2069]', {
+            param($found) '<{0:X2}>' -f [int]$found.Value[0]
+        })
+}
+
+function Write-Note([string]$Text) {
+    [Console]::Error.WriteLine((Get-Visible $Text))
+}
+
+function Stop-Tool([string]$Text, [int]$Code = 1) {
+    Write-Note "ps-format: $Text"
+    exit $Code
+}
+
+function Get-Color([Token]$Token) {
+    if ($Token.Kind -eq 'Comment') { return 90 }
+    if ($Token -is [StringToken] -and $Token.Kind -ne 'Generic') { return 32 }
+    if ($Token.Kind -in 'Variable', 'SplattedVariable') { return 36 }
+    if ($Token.Kind -eq 'Number') { return 35 }
+    if ($Token.TokenFlags -band [TokenFlags]::Keyword) { return 34 }
+    if ($Token.TokenFlags -band [TokenFlags]::CommandName) { return 33 }
+    return 0
+}
+
+function Get-Colored([string]$Text) {
+    $tokens = $null
+    $errors = $null
+    [void][Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
+    $result = [Text.StringBuilder]::new()
+    $copied = 0
+    foreach ($token in $tokens) {
+        $color = Get-Color $token
+        $start = $token.Extent.StartOffset
+        if (-not $color -or $start -lt $copied) { continue }
+        [void]$result.Append((Get-Visible $Text.Substring($copied, $start - $copied)))
+        # Colored line by line, because a pager such as less ends color at each
+        # line break.
+        foreach ($line in (Get-Visible $token.Extent.Text) -split '(\n)') {
+            [void]$result.Append($(if ($line -in '', "`n") { $line } else { "`e[${color}m$line`e[0m" }))
+        }
+        $copied = $token.Extent.EndOffset
+    }
+    [void]$result.Append((Get-Visible $Text.Substring($copied)))
+    $result.ToString()
+}
+
+# Puts statements joined with semicolons on their own lines, because
+# Invoke-Formatter has no rule for that.
+function Split-Statement([string]$Text, [Ast]$Ast, [Token[]]$Tokens) {
+    # The semicolons in `for (;;)` have to stay, because they separate its parts.
+    $forHeaders = @(
+        foreach ($loop in $Ast.FindAll({ $args[0] -is [ForStatementAst] }, $true)) {
+            , @($loop.Extent.StartOffset, $loop.Body.Extent.StartOffset)
+        }
+    )
+    $edits = @(
+        # Semicolons inside strings are not Semi tokens, so strings keep theirs.
+        :semicolon foreach ($token in $Tokens) {
+            if ($token.Kind -ne 'Semi') { continue }
+            $at = $token.Extent.StartOffset
+            foreach ($header in $forHeaders) {
+                if ($at -gt $header[0] -and $at -lt $header[1]) { continue semicolon }
+            }
+            $endsLine = ([regex]'\G[ \t]*(\n|$)').IsMatch($Text, $at + 1)
+            [pscustomobject]@{ At = $at; Length = 1; New = $(if ($endsLine) { '' } else { "`n" }) }
+        }
+        # Splitting a hashtable's entries leaves the first one beside its brace.
+        foreach ($table in $Ast.FindAll({ $args[0] -is [HashtableAst] }, $true)) {
+            if ($table.Extent.Text.Contains(';')) {
+                [pscustomobject]@{ At = $table.Extent.StartOffset + 2; Length = 0; New = "`n" }
+            }
+        }
+    )
+    $result = [Text.StringBuilder]::new()
+    $copied = 0
+    foreach ($edit in $edits | Sort-Object At) {
+        [void]$result.Append($Text, $copied, $edit.At - $copied).Append($edit.New)
+        $copied = $edit.At + $edit.Length
+    }
+    [void]$result.Append($Text, $copied, $Text.Length - $copied)
+    $result.ToString()
+}
+
+function Get-Count([int]$Count, [string]$Noun) {
+    '{0:N0} {1}{2}' -f $Count, $Noun, $(if ($Count -ne 1) { 's' })
+}
+
+# Options
+
+$path = $null
+$output = $null
+$force = $false
+$color = -not $env:NO_COLOR
+for ($i = 0; $i -lt $args.Count; $i++) {
+    $argument = [string]$args[$i]
+    if ($argument -in '-h', '--help') {
+        [Console]::Out.WriteLine($usage)
+        exit 0
+    } elseif ($argument -in '-o', '--output') {
+        $i++
+        if ($i -ge $args.Count) { Stop-Tool "$argument needs a path; see ps-format --help" 2 }
+        $output = [string]$args[$i]
+    } elseif ($argument.StartsWith('--output=')) {
+        $output = $argument.Substring('--output='.Length)
+    } elseif ($argument -eq '--force') {
+        $force = $true
+    } elseif ($argument -eq '--no-color') {
+        $color = $false
+    } elseif ($argument.StartsWith('-') -and $argument -ne '-') {
+        Stop-Tool "unknown option $argument; see ps-format --help" 2
+    } elseif ($path) {
+        Stop-Tool "expected one file, got $path and $argument" 2
+    } else {
+        $path = $argument
+    }
+}
+if (-not $path) { Stop-Tool 'no file given; see ps-format --help' 2 }
+
+try {
+    if ($path -ne '-' -and -not [IO.File]::Exists($path)) { Stop-Tool "$path is not a file" }
+    if ($output -and [IO.File]::Exists($output)) {
+        # -ef compares the files and not their names, so no link to the original
+        # gets past it.
+        /usr/bin/test $path -ef $output
+        if ($LASTEXITCODE -eq 0) { Stop-Tool "$output is the original script; choose another path" }
+        if (-not $force) { Stop-Tool "$output already exists; use --force to replace it" }
+    }
+
+    # The reader detects UTF-16 and UTF-8 from a byte order mark.
+    $stream = if ($path -eq '-') { [Console]::OpenStandardInput() } else { [IO.File]::OpenRead($path) }
+    $reader = [IO.StreamReader]::new($stream, $true)
+    # Invoke-Formatter refuses text with mixed line endings, which a Windows
+    # script would have once its statements are split. PowerShell also ends a line
+    # at a carriage return alone.
+    $text = $reader.ReadToEnd() -replace '\r\n?', "`n"
+    $reader.Dispose()
+
+    # For these statements the parser itself looks up modules or assemblies,
+    # whose names the sample chooses. It accepts comments and backticks between
+    # the words.
+    if ($text -match '(?is)\busing(\s|`|<#.*?#>)*\b(module|assembly)\b|\bImport-DscResource\b') {
+        Stop-Tool "$path loads code while it is parsed ($($Matches[0])); read it in an editor instead"
+    }
+
+    $tokens = $null
+    $errors = $null
+    $ast = [Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+    if ($errors) {
+        $first = $errors[0]
+        Write-Note "ps-format: $(Get-Count $errors.Count 'syntax error'), so the result may be wrong; the first is on line $($first.Extent.StartLineNumber): $($first.Message)"
+    }
+
+    Import-Module PSScriptAnalyzer
+    $formatted = Invoke-Formatter -ScriptDefinition (Split-Statement $text $ast $tokens) -Settings @{
+        IncludeRules = 'PSPlaceOpenBrace', 'PSPlaceCloseBrace', 'PSUseConsistentIndentation', 'PSUseConsistentWhitespace'
+        Rules        = @{
+            PSPlaceOpenBrace           = @{ Enable = $true; OnSameLine = $true; NewLineAfter = $true; IgnoreOneLineBlock = $false }
+            PSPlaceCloseBrace          = @{ Enable = $true; NewLineAfter = $false; IgnoreOneLineBlock = $false; NoEmptyLineBefore = $true }
+            PSUseConsistentIndentation = @{ Enable = $true; Kind = 'space'; IndentationSize = 4 }
+            PSUseConsistentWhitespace  = @{ Enable = $true }
+        }
+    }
+    $formatted = $formatted.TrimEnd() + "`n"
+
+    if ($output) {
+        [IO.File]::WriteAllText($output, $formatted)
+    } elseif ([Console]::IsOutputRedirected) {
+        [Console]::Out.Write($formatted)
+    } else {
+        [Console]::Out.Write($(if ($color) { Get-Colored $formatted } else { Get-Visible $formatted }))
+    }
+} catch {
+    Stop-Tool $_.Exception.GetBaseException().Message
+}
+
+$lines = $formatted.TrimEnd() -split "`n"
+$longest = 0
+for ($i = 1; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Length -gt $lines[$longest].Length) { $longest = $i }
+}
+$before = Get-Count ($text.TrimEnd() -split "`n").Count 'line'
+$label = if ($output) { "wrote $output" } else { 'ps-format' }
+Write-Note "${label}: $before -> $(Get-Count $lines.Count 'line'); longest is line $($longest + 1) ($(Get-Count $lines[$longest].Length 'character'))"
