@@ -144,8 +144,9 @@ try {
     if ($path -ne '-' -and -not [IO.File]::Exists($path)) { Stop-Tool "$path is not a file" }
     if ($output -and [IO.File]::Exists($output)) {
         # -ef compares the files and not their names, so no link to the original
-        # gets past it.
-        /usr/bin/test $path -ef $output
+        # gets past it. env finds test, which is in /bin on macOS and /usr/bin on
+        # Linux.
+        /usr/bin/env test $path -ef $output
         if ($LASTEXITCODE -eq 0) { Stop-Tool "$output is the original script; choose another path" }
         if (-not $force) { Stop-Tool "$output already exists; use --force to replace it" }
     }

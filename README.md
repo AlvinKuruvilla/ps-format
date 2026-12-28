@@ -39,8 +39,8 @@ pwsh -Command 'Install-Module PSScriptAnalyzer'
 install -m 755 ps-format /usr/local/bin/ps-format
 ```
 
-Windows is not supported: with `-o`, it calls `/usr/bin/test` to check that it
-is not about to overwrite the original.
+Windows is not supported: with `-o`, it uses the Unix `test` command to check
+that it is not about to overwrite the original.
 
 ## Usage
 

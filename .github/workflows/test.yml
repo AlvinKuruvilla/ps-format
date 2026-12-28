@@ -11,6 +11,8 @@ permissions:
 jobs:
   test:
     strategy:
+      # A failure on one system should not hide the result on the other.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
